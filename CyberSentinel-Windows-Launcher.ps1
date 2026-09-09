@@ -25,28 +25,29 @@ function Write-Step {
 function Read-SecureInput {
     param([string]$Prompt)
     Write-Host $Prompt -NoNewline -ForegroundColor Yellow
-    $input = ""
+    $typed = ""
     while ($true) {
         $key = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
         if ($key.VirtualKeyCode -eq 13) { Write-Host ""; break }
         elseif ($key.VirtualKeyCode -eq 8) {
-            if ($input.Length -gt 0) {
-                $input = $input.Substring(0, $input.Length - 1)
+            if ($typed.Length -gt 0) {
+                $typed = $typed.Substring(0, $typed.Length - 1)
                 Write-Host "`b `b" -NoNewline
             }
         } elseif ($key.Character -match '[^\x00-\x1F\x7F]') {
-            $input += $key.Character
+            $typed += $key.Character
             Write-Host "*" -NoNewline -ForegroundColor Gray
         }
     }
-    return ($input -replace '[\x00-\x1F\x7F]', '')
+    return ($typed -replace '[\x00-\x1F\x7F]', '')
 }
 
 function Show-Spinner {
     param(
         [System.Management.Automation.Job]$Job,
         [string]$Label,
-        [ConsoleColor]$Color = "Cyan"
+        [ConsoleColor]$Color = "Cyan",
+        [switch]$NoThrow
     )
     $frames = @(
         " >--      ","  >--     ","   >--    ","    >--   ",
@@ -68,7 +69,9 @@ function Show-Spinner {
         [Console]::CursorVisible = $cursorVisible
         Write-Host ("`r" + (" " * ($Label.Length + 25)) + "`r") -NoNewline
     }
-    if ($Job.State -eq "Failed") {
+    # -NoThrow is used where the caller inspects $Job.State itself and
+    # renders its own error / retry path.
+    if ($Job.State -eq "Failed" -and -not $NoThrow) {
         throw "Task failed: $($Job.ChildJobs[0].JobStateInfo.Reason.Message)"
     }
 }
@@ -87,9 +90,16 @@ try {
         Read-Host "Press Enter to exit"; exit 1
     }
 
-    $privateRepoOwner  = "cybersentinel-06"
+    # ────────────────────────────────────────────────────────────
+    # Private repo coordinates
+    # All private-repo dependency locations live here — change
+    # these and nothing else if the repo or folder layout moves.
+    # ────────────────────────────────────────────────────────────
+    $privateRepoOwner  = "Virtual-Galaxy-Infotech-Ltd"
     $privateRepoName   = "CyberSentinel-SIEM"
-    $privateScriptPath = "AGENTS/INSTALLATION-SCRIPTS/CyberSentinel-Windows-Install.ps1"
+    $privateAgentDir   = "AGENTS/WINDOWS-AGENT"
+    $privateScriptDir  = "AGENTS/INSTALLATION-SCRIPTS"
+    $privateScriptPath = "$privateScriptDir/CyberSentinel-Windows-Install.ps1"
 
     # ────────────────────────────────────────────────────────────
     # Banner — printed here so the main script doesn't repeat it
@@ -134,10 +144,11 @@ try {
         } else { "****" }
         Write-Host ""
 
-        # Validate by checking the 3 private files directly — same approach as the original script
-        $vOwner = $privateRepoOwner
-        $vRepo  = $privateRepoName
-        $vToken = $script:RawToken
+        # Validate by checking the 3 private files directly
+        $vOwner    = $privateRepoOwner
+        $vRepo     = $privateRepoName
+        $vAgentDir = $privateAgentDir
+        $vToken    = $script:RawToken
 
         $hdrsForValidation = @{
             Authorization = "Bearer $vToken"
@@ -147,26 +158,30 @@ try {
 
         $vHdrs = $hdrsForValidation
         $job = Start-Job -ScriptBlock {
-            param($owner, $repo, $hdrs)
+            param($owner, $repo, $agentDir, $hdrs)
             $files = @(
-                "AGENTS/WINDOWS-AGENT/ossec.conf",
-                "AGENTS/WINDOWS-AGENT/enrich.ps1",
-                "AGENTS/WINDOWS-AGENT/sysmon.ps1"
+                "$agentDir/ossec.conf",
+                "$agentDir/enrich.ps1",
+                "$agentDir/sysmon.ps1"
             )
             foreach ($f in $files) {
                 $url = "https://api.github.com/repos/$owner/$repo/contents/$f"
                 Invoke-WebRequest -Uri $url -Headers $hdrs -Method GET -UseBasicParsing | Out-Null
             }
-        } -ArgumentList $vOwner, $vRepo, $vHdrs
+        } -ArgumentList $vOwner, $vRepo, $vAgentDir, $vHdrs
         Remove-Variable vToken, vHdrs, hdrsForValidation
 
-        Show-Spinner -Job $job -Label "Validating GitHub access..."
+        Show-Spinner -Job $job -Label "Validating GitHub access..." -NoThrow
 
         if ($job.State -eq "Failed") {
             Receive-Job $job -ErrorAction SilentlyContinue | Out-Null
             Remove-Job $job -Force -ErrorAction SilentlyContinue
             Write-Host "  ✗ GitHub access failed (attempt $attempt/$MAX_ATTEMPTS)." -ForegroundColor Red
-            Write-Host "    Check token scope ('repo') and expiry." -ForegroundColor DarkGray
+            Write-Host "    Check that the token:" -ForegroundColor DarkGray
+            Write-Host "      • has scope 'repo' (classic) or Contents:Read (fine-grained)" -ForegroundColor DarkGray
+            Write-Host "      • has not expired" -ForegroundColor DarkGray
+            Write-Host "      • is authorised for the $privateRepoOwner org" -ForegroundColor DarkGray
+            Write-Host "        (SSO authorisation / org owner approval)" -ForegroundColor DarkGray
             if ($attempt -eq $MAX_ATTEMPTS) { Read-Host "Press Enter to exit"; exit 1 }
             Write-Host "  Please try again." -ForegroundColor Yellow
         } else {
