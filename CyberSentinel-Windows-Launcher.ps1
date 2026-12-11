@@ -1,8 +1,9 @@
 # ================================================================
-# CyberSentinel — Windows Public Launcher
+# CyberSentinel — Windows Public Launcher (Forgejo edition)
 # ================================================================
 # This is the ONLY script that lives on the public repo.
-# It validates the GitHub token, then fetches the private
+# It validates the Forgejo access token against the internal
+# Forgejo server (git.vgipl.com), then fetches the private
 # installer script into a string in memory and executes it
 # via Invoke-Expression — the script is NEVER written to disk.
 # ================================================================
@@ -10,6 +11,10 @@
 #Requires -RunAsAdministrator
 $ErrorActionPreference = "Stop"
 $ProgressPreference    = "SilentlyContinue"
+
+# Ensure TLS 1.2 is available (Windows PowerShell 5.1 on older builds)
+[Net.ServicePointManager]::SecurityProtocol =
+    [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # ================================================================
 # Helpers
@@ -69,8 +74,8 @@ function Show-Spinner {
         [Console]::CursorVisible = $cursorVisible
         Write-Host ("`r" + (" " * ($Label.Length + 25)) + "`r") -NoNewline
     }
-    # -NoThrow is used where the caller inspects $Job.State itself and
-    # renders its own error / retry path.
+    # -NoThrow is used where the caller inspects the job result itself
+    # and renders its own error / retry path.
     if ($Job.State -eq "Failed" -and -not $NoThrow) {
         throw "Task failed: $($Job.ChildJobs[0].JobStateInfo.Reason.Message)"
     }
@@ -91,12 +96,15 @@ try {
     }
 
     # ────────────────────────────────────────────────────────────
-    # Private repo coordinates
+    # Private repo coordinates (Forgejo)
     # All private-repo dependency locations live here — change
-    # these and nothing else if the repo or folder layout moves.
+    # these and nothing else if the server, repo or layout moves.
     # ────────────────────────────────────────────────────────────
+    $forgejoBase       = "https://git.vgipl.com"
+    $forgejoApi        = "$forgejoBase/api/v1"
     $privateRepoOwner  = "Virtual-Galaxy-Infotech-Ltd"
     $privateRepoName   = "CyberSentinel-SIEM"
+    $privateRepoRef    = ""      # branch/tag; empty = repo default branch
     $privateAgentDir   = "AGENTS/WINDOWS-AGENT"
     $privateScriptDir  = "AGENTS/INSTALLATION-SCRIPTS"
     $privateScriptPath = "$privateScriptDir/CyberSentinel-Windows-Install.ps1"
@@ -116,9 +124,9 @@ try {
     Write-Host ""
 
     # ────────────────────────────────────────────────────────────
-    # GitHub Token — collect, validate, 3 attempts
+    # Forgejo Token — collect, validate, 3 attempts
     # ────────────────────────────────────────────────────────────
-    Write-Step "GitHub Token"
+    Write-Step "Forgejo Access Token"
 
     $MAX_ATTEMPTS = 3
     $attempt      = 0
@@ -127,108 +135,134 @@ try {
     while ($attempt -lt $MAX_ATTEMPTS -and -not $validated) {
         $attempt++
 
-        $script:RawToken = Read-SecureInput "  Enter GitHub Personal Access Token: "
+        $script:RawToken = Read-SecureInput "  Enter Forgejo Access Token: "
 
         if ([string]::IsNullOrWhiteSpace($script:RawToken)) {
             Write-Host ""
             Write-Host "  ✗ Token cannot be empty (attempt $attempt/$MAX_ATTEMPTS)." -ForegroundColor Red
-            Write-Host "    Generate at: https://github.com/settings/tokens  (scope: repo)" -ForegroundColor DarkGray
+            Write-Host "    Generate at: $forgejoBase/user/settings/applications" -ForegroundColor DarkGray
+            Write-Host "    (permission: repository → Read)" -ForegroundColor DarkGray
             if ($attempt -eq $MAX_ATTEMPTS) { Read-Host "Press Enter to exit"; exit 1 }
             continue
         }
-
-        # Masked confirmation
-        $t = $script:RawToken
-        $masked = if ($t.Length -gt 8) {
-            $t.Substring(0,4) + ("*" * ($t.Length - 8)) + $t.Substring($t.Length - 4)
-        } else { "****" }
         Write-Host ""
 
-        # Validate by checking the 3 private files directly
-        $vOwner    = $privateRepoOwner
-        $vRepo     = $privateRepoName
-        $vAgentDir = $privateAgentDir
-        $vToken    = $script:RawToken
-
-        $hdrsForValidation = @{
-            Authorization = "Bearer $vToken"
+        # Validate by checking the private files + installer directly
+        $vHdrs = @{
+            Authorization = "token $($script:RawToken)"
             "User-Agent"  = "CyberSentinel-Agent-Installer"
-            Accept        = "application/vnd.github+json"
+            Accept        = "application/json"
         }
 
-        $vHdrs = $hdrsForValidation
         $job = Start-Job -ScriptBlock {
-            param($owner, $repo, $agentDir, $hdrs)
+            param($api, $owner, $repo, $ref, $agentDir, $installerPath, $hdrs)
+            [Net.ServicePointManager]::SecurityProtocol =
+                [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
             $files = @(
                 "$agentDir/ossec.conf",
                 "$agentDir/enrich.ps1",
-                "$agentDir/sysmon.ps1"
+                "$agentDir/sysmon.ps1",
+                $installerPath
             )
             foreach ($f in $files) {
-                $url = "https://api.github.com/repos/$owner/$repo/contents/$f"
-                Invoke-WebRequest -Uri $url -Headers $hdrs -Method GET -UseBasicParsing | Out-Null
+                $url = "$api/repos/$owner/$repo/contents/$f"
+                if ($ref) { $url += "?ref=$ref" }
+                try {
+                    Invoke-WebRequest -Uri $url -Headers $hdrs -Method GET -UseBasicParsing | Out-Null
+                } catch {
+                    $code = $null
+                    if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+                    return [pscustomobject]@{ Ok = $false; Status = $code; File = $f; Message = $_.Exception.Message }
+                }
             }
-        } -ArgumentList $vOwner, $vRepo, $vAgentDir, $vHdrs
-        Remove-Variable vToken, vHdrs, hdrsForValidation
+            return [pscustomobject]@{ Ok = $true }
+        } -ArgumentList $forgejoApi, $privateRepoOwner, $privateRepoName, $privateRepoRef,
+                        $privateAgentDir, $privateScriptPath, $vHdrs
+        Remove-Variable vHdrs
 
-        Show-Spinner -Job $job -Label "Validating GitHub access..." -NoThrow
+        Show-Spinner -Job $job -Label "Validating Forgejo access..." -NoThrow
 
-        if ($job.State -eq "Failed") {
-            Receive-Job $job -ErrorAction SilentlyContinue | Out-Null
-            Remove-Job $job -Force -ErrorAction SilentlyContinue
-            Write-Host "  ✗ GitHub access failed (attempt $attempt/$MAX_ATTEMPTS)." -ForegroundColor Red
-            Write-Host "    Check that the token:" -ForegroundColor DarkGray
-            Write-Host "      • has scope 'repo' (classic) or Contents:Read (fine-grained)" -ForegroundColor DarkGray
-            Write-Host "      • has not expired" -ForegroundColor DarkGray
-            Write-Host "      • is authorised for the $privateRepoOwner org" -ForegroundColor DarkGray
-            Write-Host "        (SSO authorisation / org owner approval)" -ForegroundColor DarkGray
+        $vResult = Receive-Job $job -Wait -ErrorAction SilentlyContinue | Select-Object -Last 1
+        Remove-Job $job -Force -ErrorAction SilentlyContinue
+
+        if ($vResult -and $vResult.Ok) {
+            Write-Host "  ✓ Forgejo access confirmed." -ForegroundColor Green
+            $validated = $true
+        } else {
+            Write-Host "  ✗ Forgejo access failed (attempt $attempt/$MAX_ATTEMPTS)." -ForegroundColor Red
+            $status = if ($vResult) { $vResult.Status } else { $null }
+            switch ($status) {
+                401 {
+                    Write-Host "    The token is invalid, revoked or expired." -ForegroundColor DarkGray
+                }
+                403 {
+                    Write-Host "    The token is missing the 'repository: Read' permission." -ForegroundColor DarkGray
+                }
+                404 {
+                    Write-Host "    The token's user cannot see $privateRepoOwner/$privateRepoName" -ForegroundColor DarkGray
+                    Write-Host "    (not an org/team member or collaborator), or a file is missing:" -ForegroundColor DarkGray
+                    Write-Host "      $($vResult.File)" -ForegroundColor DarkGray
+                }
+                default {
+                    Write-Host "    Could not reach $forgejoBase." -ForegroundColor DarkGray
+                    Write-Host "      • check network / VPN / DNS for git.vgipl.com" -ForegroundColor DarkGray
+                    Write-Host "      • check the server's TLS certificate is trusted on this machine" -ForegroundColor DarkGray
+                    if ($vResult -and $vResult.Message) {
+                        Write-Host "      ($($vResult.Message))" -ForegroundColor DarkGray
+                    }
+                }
+            }
+            Write-Host "    Tokens: $forgejoBase/user/settings/applications" -ForegroundColor DarkGray
             if ($attempt -eq $MAX_ATTEMPTS) { Read-Host "Press Enter to exit"; exit 1 }
             Write-Host "  Please try again." -ForegroundColor Yellow
-        } else {
-            Receive-Job $job -Wait | Out-Null
-            Remove-Job $job -Force -ErrorAction SilentlyContinue
-            Write-Host "  ✓ GitHub access confirmed." -ForegroundColor Green
-            $validated = $true
         }
     }
 
     # ────────────────────────────────────────────────────────────
     # Fetch private installer into memory + execute
     #
-    # The script is downloaded via GitHub API (returns base64),
-    # decoded into a string in RAM, and run with Invoke-Expression.
-    # It is NEVER written to disk.
+    # The script is downloaded via the Forgejo contents API
+    # (returns base64), decoded into a string in RAM, and run
+    # with Invoke-Expression. It is NEVER written to disk.
     #
-    # CS_TOKEN_PREVALIDATED and CS_GITHUB_TOKEN are set as env vars
+    # CS_TOKEN_PREVALIDATED and CS_FORGEJO_TOKEN are set as env vars
     # so the main script skips its own banner + token step entirely,
     # producing one seamless unbroken flow for the user.
     # ────────────────────────────────────────────────────────────
-    $fetchUrl   = "https://api.github.com/repos/$privateRepoOwner/$privateRepoName/contents/$privateScriptPath"
-    $fetchToken = $script:RawToken
-    $fetchHdrs  = @{
-        Authorization = "Bearer $fetchToken"
+    $fetchUrl = "$forgejoApi/repos/$privateRepoOwner/$privateRepoName/contents/$privateScriptPath"
+    if ($privateRepoRef) { $fetchUrl += "?ref=$privateRepoRef" }
+    $fetchHdrs = @{
+        Authorization = "token $($script:RawToken)"
         "User-Agent"  = "CyberSentinel-Agent-Installer"
-        Accept        = "application/vnd.github+json"
+        Accept        = "application/json"
     }
 
     $job = Start-Job -ScriptBlock {
         param($url, $hdrs)
+        [Net.ServicePointManager]::SecurityProtocol =
+            [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         $response = Invoke-RestMethod -Uri $url -Headers $hdrs -Method GET -ErrorAction Stop
         return [System.Text.Encoding]::UTF8.GetString(
                    [System.Convert]::FromBase64String($response.content))
     } -ArgumentList $fetchUrl, $fetchHdrs
-    Remove-Variable fetchToken, fetchHdrs
+    Remove-Variable fetchHdrs
 
     Show-Spinner -Job $job -Label "Loading installer..."
 
     $installerScript = Receive-Job $job -Wait -ErrorAction Stop
     Remove-Job $job -Force -ErrorAction SilentlyContinue
 
+    if ([string]::IsNullOrWhiteSpace($installerScript)) {
+        throw "Installer script downloaded from Forgejo was empty."
+    }
+    # Strip a UTF-8 BOM if the file was saved with one
+    $installerScript = $installerScript.TrimStart([char]0xFEFF)
+
     # Pass token + flag to main script via env vars.
     # Main script reads these, wipes them immediately, and skips
     # its own banner + token step — user sees one continuous flow.
     $env:CS_TOKEN_PREVALIDATED = "1"
-    $env:CS_GITHUB_TOKEN       = $script:RawToken
+    $env:CS_FORGEJO_TOKEN      = $script:RawToken
 
     # Wipe our local copy now — env var is the only reference left
     $script:RawToken = $null
@@ -241,6 +275,6 @@ try {
     # Guaranteed wipe on any exit path including Ctrl+C
     $script:RawToken           = $null
     $env:CS_TOKEN_PREVALIDATED = $null
-    $env:CS_GITHUB_TOKEN       = $null
+    $env:CS_FORGEJO_TOKEN      = $null
     [System.GC]::Collect()
 }
